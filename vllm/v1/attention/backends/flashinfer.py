@@ -1076,6 +1076,14 @@ class FlashInferTrtllmAPIDecode:
 
 
 @dataclass
+class MixedQmulBatch:
+    block_table: torch.Tensor
+    seq_lens: torch.Tensor
+    query_start_loc: torch.Tensor
+    max_query_len: int
+
+
+@dataclass
 class FlashInferMetadata:
     kv_cache_layout: KVCacheLayout
     num_actual_tokens: int
@@ -1111,6 +1119,7 @@ class FlashInferMetadata:
     # mm-prefix wrapper planned beside the causal prefill path.
     mm_wrapper: BatchPrefillWithCausalBidirectionalRangesWrapper | None = None
     mm_prefill_ranges: torch.Tensor | None = None
+    mixed_qmul: MixedQmulBatch | None = None
 
 
 class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
@@ -1225,7 +1234,9 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             if self.nvfp4_fa2 and self.head_dim == 64:
                 raise NotImplementedError("fa2 prefill misreads NVFP4 at head_size 64.")
             if self.nvfp4_trtllm or self.is_kvcache_fp8_k_nvfp4_v:
-                if (
+                if not (
+                    self.is_kvcache_fp8_k_nvfp4_v and envs.VLLM_FLASHINFER_MIXED_KV_QMUL
+                ) and (
                     force_use_trtllm_attention() is False
                     or not supports_trtllm_attention(is_prefill=True)
                     or not supports_trtllm_attention(is_prefill=False)
@@ -1268,9 +1279,16 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         # Prefer TRTLLM/XQA for decoding whenever supported. The decode kernel
         # must be selected statically for FULL cudagraph capture.
         # XQA reads an NVFP4 cache only on SM12x; SM90 decodes it with fa2.
-        can_use_xqa_or_trtllm_gen_decode = can_use_trtllm_attention(
-            self.num_qo_heads, self.num_kv_heads, is_prefill=False
-        ) and (not self.nvfp4_fa2 or current_platform.is_device_capability_family(120))
+        self.use_mixed_qmul = (
+            self.is_kvcache_fp8_k_nvfp4_v and envs.VLLM_FLASHINFER_MIXED_KV_QMUL
+        )
+        can_use_xqa_or_trtllm_gen_decode = (
+            not self.use_mixed_qmul
+            and can_use_trtllm_attention(
+                self.num_qo_heads, self.num_kv_heads, is_prefill=False
+            )
+            and (not self.nvfp4_fa2 or current_platform.is_device_capability_family(120))
+        )
         # Page sizes >= 128 require the trtllm-gen GQA/MQA path (guaranteed by
         # get_supported_kernel_block_sizes).
         assert self.page_size <= 64 or (
@@ -1409,6 +1427,21 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             if self.flashinfer_trtllm_api_decode_kernel is not None
             else "flashinfer-native"
         )
+        if self.use_mixed_qmul:
+            if (
+                speculative_config
+                or self.has_sinks
+                or self.logits_soft_cap
+                or (
+                    self.q_data_type_prefill != FP8_DTYPE
+                    or self.q_data_type_decode != FP8_DTYPE
+                )
+            ):
+                raise NotImplementedError(
+                    "Mixed QMUL requires FP8 queries and dense causal attention "
+                    "without speculative masks, sinks or logit soft caps"
+                )
+            decode_backend = "flashinfer-native-mixed-qmul"
         logger.info_once(
             "FlashInfer resolved query dtypes: prefill=%s, decode=%s, "
             "decode_backend=%s, kv_cache_dtype=%s, arch=%s",
@@ -2000,6 +2033,31 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             )
         use_mm_prefix = num_mm_tokens > 0
 
+        if self.use_mixed_qmul:
+            if use_mm_prefix:
+                raise NotImplementedError("Mixed QMUL does not support multimodal ranges")
+            num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
+                split_decodes_and_prefills(common_attn_metadata, decode_threshold=1)
+            )
+            return FlashInferMetadata(
+                kv_cache_layout=self.kv_cache_layout,
+                num_actual_tokens=num_actual_tokens,
+                q_data_type_prefill=self.q_data_type_prefill,
+                q_data_type_decode=self.q_data_type_decode,
+                num_decodes=num_decodes,
+                num_prefills=num_prefills,
+                num_decode_tokens=num_decode_tokens,
+                num_prefill_tokens=num_prefill_tokens,
+                causal=True,
+                prefill=None,
+                decode=None,
+                mixed_qmul=MixedQmulBatch(
+                    common_attn_metadata.block_table_tensor[:num_reqs],
+                    common_attn_metadata.seq_lens[:num_reqs],
+                    common_attn_metadata.query_start_loc[: num_reqs + 1],
+                    common_attn_metadata.max_query_len,
+                ),
+            )
         route_decode = not dynamic_causal and (causal or self.use_xqa)
         if route_decode:
             num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
@@ -2913,6 +2971,27 @@ class FlashInferImpl(AttentionImpl):
             key_data, value_data, value_scales = fp8_k_nvfp4_v_cache_split_views(
                 kv_cache_permute, hs
             )
+            if (batch := attn_metadata.mixed_qmul) is not None:
+                from flashinfer.attention.mixed_kv import paged_fp8_k_nvfp4_v_fmha
+
+                if get_flashinfer_layout_string(kv_cache_layout) == "NHD":
+                    key_data = key_data.transpose(1, 2)
+                    value_data = value_data.transpose(1, 2)
+                    value_scales = value_scales.transpose(1, 2)
+                paged_fp8_k_nvfp4_v_fmha(
+                    self.maybe_quant_query(query, FP8_DTYPE, layer._q_scale),
+                    key_data,
+                    value_data,
+                    value_scales,
+                    batch.block_table,
+                    batch.seq_lens,
+                    batch.query_start_loc,
+                    max_q_len=batch.max_query_len,
+                    out=output,
+                    qk_scale=self.bmm1_scale,
+                    v_scale=self.bmm2_scale,
+                )
+                return output_padded
             packed_kv_data = (key_data, value_data)
             packed_kv_block_scales = (None, value_scales)
             kv_cache_tuple = packed_kv_data
