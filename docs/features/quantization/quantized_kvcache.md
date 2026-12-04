@@ -70,6 +70,20 @@ llm = LLM(
 
 ---
 
+## FP8 Keys and NVFP4 Values
+
+`--kv-cache-dtype fp8_k_nvfp4_v` stores each key in FP8 E4M3 and each
+value in NVFP4, including one FP8 scale per 16 value elements. This is a
+within-layer format, not a mapping of different formats to different layers.
+At the same head dimension it uses 21.875% fewer attention-cache bytes than
+FP8 K/V. The increase in usable token slots can be smaller, particularly
+when a hybrid model also allocates recurrent state.
+
+This format requires matching FlashInfer TRTLLM-Gen prefill **and** decode
+kernels on SM100 or SM103, BF16 model activations, FP8 queries, and 64-token
+kernel pages. The supported head dimensions are 64, 128, and 256. Installing
+a FlashInfer version with only mixed prefill cubins is not sufficient.
+
 ## Examples
 
 ### 1. No Calibration (`kv_cache_dtype="fp8"`)
