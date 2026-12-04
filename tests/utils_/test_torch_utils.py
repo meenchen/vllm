@@ -91,24 +91,25 @@ def test_fp8_k_nvfp4_v_cache_dtype() -> None:
 
 
 @pytest.mark.parametrize("layout", ["NHD", "HND"])
-@pytest.mark.parametrize("head_size", [128, 256])
+@pytest.mark.parametrize("head_size", [64, 128, 256])
 @pytest.mark.parametrize("num_heads", [1, 2, 4, 8])
+@pytest.mark.parametrize("padding", [0, 16])
 def test_fp8_k_nvfp4_v_cache_split_views(
-    layout: str, head_size: int, num_heads: int
+    layout: str, head_size: int, num_heads: int, padding: int
 ) -> None:
     num_pages, block_size = 2, 64
     value_dim = head_size // 2
     scale_dim = head_size // 16
     total_dim = head_size + value_dim + scale_dim
 
-    if layout == "NHD":
-        physical = torch.zeros(
-            num_pages, block_size, num_heads, total_dim, dtype=torch.uint8
-        )
-    else:
-        physical = torch.zeros(
-            num_pages, num_heads, block_size, total_dim, dtype=torch.uint8
-        )
+    items_per_page = block_size * num_heads
+    widths = [items_per_page * d for d in (head_size, value_dim, scale_dim)]
+    # Model a layer view into a wider row with other data on both sides.
+    page_end = padding + sum(widths)
+    rows = torch.zeros(num_pages, page_end + padding, dtype=torch.uint8)
+    payload = rows[:, padding:page_end]
+    inner = (block_size, num_heads) if layout == "NHD" else (num_heads, block_size)
+    physical = payload.view(num_pages, *inner, total_dim)
 
     key, value, value_scale = fp8_k_nvfp4_v_cache_split_views(physical, head_size)
     assert key.shape == (*physical.shape[:3], head_size)
@@ -118,12 +119,13 @@ def test_fp8_k_nvfp4_v_cache_split_views(
     assert value.dtype == torch.uint8
     assert value_scale.dtype == torch.float8_e4m3fn
 
-    items_per_page = block_size * num_heads
-    assert all(
-        t.stride(0) == items_per_page * total_dim for t in (key, value, value_scale)
-    )
-    assert value.storage_offset() == items_per_page * head_size
-    assert value_scale.storage_offset() == items_per_page * (head_size + value_dim)
+    assert all(t.stride(0) == rows.stride(0) for t in (key, value, value_scale))
+    for marker, view in enumerate((key, value, value_scale), 1):
+        view[1].view(torch.uint8).fill_(marker)
+    for marker, region in enumerate(payload[1].split(widths), 1):
+        assert (region == marker).all()
+    assert not rows[0].any()
+    assert not rows[1, :padding].any() and not rows[1, page_end:].any()
 
 
 def test_fp8_k_nvfp4_v_cache_split_views_rejects_invalid_input() -> None:
