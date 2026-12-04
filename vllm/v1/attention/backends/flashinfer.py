@@ -1928,6 +1928,8 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         num_reqs = common_attn_metadata.num_reqs
         num_actual_tokens = common_attn_metadata.num_actual_tokens
         causal = common_attn_metadata.causal
+        if self.is_kvcache_fp8_k_nvfp4_v and causal is not True:
+            raise NotImplementedError("fp8_k_nvfp4_v requires causal attention")
         dynamic_causal = isinstance(causal, torch.Tensor)
         assert not dynamic_causal or self.vllm_config.diffusion_config is not None
         if self.use_doc_segments and (

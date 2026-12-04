@@ -16,6 +16,15 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
 from vllm.v1.worker.utils import select_common_block_size
 
 
+@pytest.mark.parametrize("causal", [False, torch.tensor([True, False])])
+def test_mixed_cache_rejects_non_causal_batch_before_planning(causal):
+    builder = object.__new__(flashinfer.FlashInferMetadataBuilder)
+    builder.is_kvcache_fp8_k_nvfp4_v = True
+    common = SimpleNamespace(num_reqs=2, num_actual_tokens=4, causal=causal)
+    with pytest.raises(NotImplementedError, match="fp8_k_nvfp4_v requires causal"):
+        builder.build(0, common)
+
+
 def test_mixed_cache_rejects_alibi_at_construction():
     with pytest.raises(NotImplementedError, match="does not support ALiBi"):
         flashinfer.FlashInferImpl(
