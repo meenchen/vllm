@@ -1935,6 +1935,10 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         if self.use_doc_segments and (
             segments := build_doc_range_segments(common_attn_metadata)
         ):
+            if self.is_kvcache_fp8_k_nvfp4_v:
+                raise NotImplementedError(
+                    "fp8_k_nvfp4_v does not support bidirectional document segments"
+                )
             # Even a single-query segment needs the TRTLLM context path.
             common_attn_metadata, dynamic_causal = segments, True
             num_reqs, causal = segments.num_reqs, segments.causal
