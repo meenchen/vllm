@@ -25,6 +25,25 @@ def test_mixed_cache_rejects_non_causal_batch_before_planning(causal):
         builder.build(0, common)
 
 
+def test_mixed_cache_rejects_bidirectional_document_segments():
+    builder = object.__new__(flashinfer.FlashInferMetadataBuilder)
+    builder.is_kvcache_fp8_k_nvfp4_v = True
+    builder.use_doc_segments = True
+    common = SimpleNamespace(
+        num_reqs=1,
+        num_actual_tokens=4,
+        causal=True,
+        mm_req_doc_ranges={0: [(1, 2)]},
+        query_start_loc_cpu=torch.tensor([0, 4], dtype=torch.int32),
+        seq_lens_cpu_upper_bound=torch.tensor([4], dtype=torch.int32),
+        seq_lens=torch.tensor([4], device="cuda", dtype=torch.int32),
+        block_table_tensor=torch.zeros((1, 1), device="cuda", dtype=torch.int32),
+        slot_mapping=torch.arange(4, device="cuda"),
+    )
+    with pytest.raises(NotImplementedError, match="bidirectional document segments"):
+        builder.build(0, common)
+
+
 def test_mixed_cache_rejects_alibi_at_construction():
     with pytest.raises(NotImplementedError, match="does not support ALiBi"):
         flashinfer.FlashInferImpl(
