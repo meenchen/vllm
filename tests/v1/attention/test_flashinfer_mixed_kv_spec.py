@@ -6,6 +6,11 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm.platforms import current_platform
+
+if not current_platform.is_cuda():
+    pytest.skip("FlashInfer backend requires a CUDA platform.", allow_module_level=True)
+
 from vllm.v1.attention.backends import flashinfer
 from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
 from vllm.v1.worker.utils import select_common_block_size
