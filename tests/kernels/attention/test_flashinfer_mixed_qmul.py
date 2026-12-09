@@ -71,7 +71,14 @@ def test_direct_reader_skips_trtllm_decode_workspace(monkeypatch, fi_backend):
     monkeypatch.setattr(
         flashinfer.envs, "VLLM_FLASHINFER_MIXED_KV_QMUL_PREFILL", "direct"
     )
-    monkeypatch.setattr(flashinfer, "can_use_trtllm_attention", lambda *a, **kw: False)
+    monkeypatch.setattr(
+        flashinfer,
+        "can_use_trtllm_attention",
+        lambda *a, **kw: pytest.fail("direct decoder probed TRTLLM"),
+    )
+    monkeypatch.setattr(
+        flashinfer.current_platform, "is_device_capability_family", lambda x: x == 100
+    )
     config = SimpleNamespace(
         attention_config=SimpleNamespace(
             flashinfer_paged_backend="trtllm-gen",
@@ -81,6 +88,7 @@ def test_direct_reader_skips_trtllm_decode_workspace(monkeypatch, fi_backend):
     )
     monkeypatch.setattr(flashinfer, "get_current_vllm_config_or_none", lambda: config)
     impl = flashinfer.FlashInferImpl(8, 128, 0.125, 2, None, None, "fp8_k_nvfp4_v")
+    assert impl.supports_quant_query_input
     assert impl._multi_ctas_kv_counter_buffer is None
 
 

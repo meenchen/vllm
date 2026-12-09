@@ -79,10 +79,17 @@ At the same head dimension it uses 21.875% fewer attention-cache bytes than
 FP8 K/V. The increase in usable token slots can be smaller, particularly
 when a hybrid model also allocates recurrent state.
 
-This format requires matching FlashInfer TRTLLM-Gen prefill **and** decode
+The default reader requires matching FlashInfer TRTLLM-Gen prefill **and** decode
 kernels on SM100 or SM103, BF16 model activations, FP8 queries, and 64-token
 kernel pages. The supported head dimensions are 64, 128, and 256. Installing
 a FlashInfer version with only mixed prefill cubins is not sufficient.
+
+Alternatively, set `VLLM_FLASHINFER_MIXED_KV_QMUL=1` to use the direct
+[FlashInfer reader](https://github.com/flashinfer-ai/flashinfer/pull/10002)
+without mixed-KV cubins. It supports dense causal attention with head
+dimension 128 or 256 and requires a CUDA 13.4-capable assembler.
+`VLLM_FLASHINFER_MIXED_KV_QMUL_PREFILL=staged` additionally requires the
+ordinary FP8 context kernel, not a mixed-KV context kernel.
 
 ## Examples
 
