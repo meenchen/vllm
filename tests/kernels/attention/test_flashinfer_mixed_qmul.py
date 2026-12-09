@@ -114,6 +114,48 @@ def test_direct_metadata_preserves_layout_and_device_views(fi_backend):
     assert batch.query_start_loc.data_ptr() == offsets.data_ptr()
 
 
+@pytest.mark.parametrize("head_size", [128, 256])
+@pytest.mark.parametrize("layout_name", ["LBHNC", "LBNHC"])
+def test_mixed_allocator_page_capacity(fi_backend, head_size, layout_name):
+    from vllm.v1.kv_cache_interface import (
+        AttentionSpec,
+        KVCacheTensor,
+        KVQuantMode,
+        create_kv_cache_views,
+    )
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+
+    elements = 64 * 2 * head_size
+    budget = 450 * elements
+    for mode, pages in (
+        (KVQuantMode.FP8_PER_TENSOR, 225),
+        (KVQuantMode.FP8_K_NVFP4_V, 288),
+        (KVQuantMode.NVFP4, 400),
+    ):
+        spec = fi_backend.FlashInferBackend.customize_spec(
+            AttentionSpec(
+                block_size=64,
+                num_kv_heads=2,
+                head_size=head_size,
+                dtype=torch.uint8,
+                kv_quant_mode=mode,
+            )
+        )
+        page = spec.page_size_bytes
+        assert page * pages == budget
+        raw = torch.zeros(2 * page, dtype=torch.int8)
+        desc = KVCacheTensor(
+            size=raw.numel(),
+            layers=["attn"],
+            layer_stride=raw.numel(),
+            block_stride=page,
+        )
+        (view,) = create_kv_cache_views(raw, spec, 2, KVCacheLayout[layout_name], desc)
+        view[1].fill_(1)
+        assert not raw[:page].any()
+        assert raw[page:].eq(1).all()
+
+
 def test_staged_prefill_budget_falls_back_before_allocation():
     from vllm.v1.attention.ops.flashinfer_mixed_kv_prefill import maybe_staged_prefill
 
