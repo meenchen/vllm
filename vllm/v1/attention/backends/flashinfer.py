@@ -2691,12 +2691,13 @@ class FlashInferImpl(AttentionImpl):
                 )
             self.sinks = sinks
 
-        self.supports_xqa_or_trtllm_gen_decode = can_use_trtllm_attention(
-            num_heads, num_kv_heads, is_prefill=False
+        self.supports_xqa_or_trtllm_gen_decode = (
+            not use_mixed_qmul
+            and can_use_trtllm_attention(num_heads, num_kv_heads, is_prefill=False)
         )
         vllm_config = get_current_vllm_config_or_none()
         self.supports_quant_query_input = (
-            self.supports_xqa_or_trtllm_gen_decode
+            (use_mixed_qmul or self.supports_xqa_or_trtllm_gen_decode)
             and is_quantized_kv_cache(self.kv_cache_dtype)
             and current_platform.is_device_capability_family(100)
             and vllm_config is not None
