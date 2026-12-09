@@ -3,7 +3,7 @@
 """Attention layer with FlashInfer."""
 
 import inspect
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from enum import Enum
 from functools import partial
 from typing import ClassVar
@@ -847,6 +847,8 @@ class FlashInferBackend(AttentionBackend):
 
     @classmethod
     def supports_kv_cache_dtype(cls, kv_cache_dtype: CacheDType | None) -> bool:
+        if kv_cache_dtype == "fp8_k_nvfp4_v" and envs.VLLM_FLASHINFER_MIXED_KV_QMUL:
+            return current_platform.is_device_capability_family(100)
         if kv_cache_dtype is not None and (
             kv_cache_dtype.startswith("nvfp4") or kv_cache_dtype == "fp8_k_nvfp4_v"
         ):
@@ -890,6 +892,14 @@ class FlashInferBackend(AttentionBackend):
                 return "fp8_k_nvfp4_v supports dense decoder attention only"
             if has_sink:
                 return "fp8_k_nvfp4_v does not support attention sinks"
+            if envs.VLLM_FLASHINFER_MIXED_KV_QMUL:
+                import flashinfer
+
+                if head_size not in (128, 256):
+                    return "Direct mixed attention requires head_size=128 or 256"
+                if not callable(getattr(flashinfer, "paged_fp8_k_nvfp4_v_fmha", None)):
+                    return "Installed FlashInfer lacks paged_fp8_k_nvfp4_v_fmha"
+                return None
             from flashinfer import artifacts
 
             supports = getattr(artifacts, "supports_trtllm_gen_mixed_kv", None)
@@ -1281,7 +1291,9 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             and can_use_trtllm_attention(
                 self.num_qo_heads, self.num_kv_heads, is_prefill=False
             )
-            and (not self.nvfp4_fa2 or current_platform.is_device_capability_family(120))
+            and (
+                not self.nvfp4_fa2 or current_platform.is_device_capability_family(120)
+            )
         )
         # Page sizes >= 128 require the trtllm-gen GQA/MQA path (guaranteed by
         # get_supported_kernel_block_sizes).
@@ -2011,7 +2023,9 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
 
         if self.use_mixed_qmul:
             if use_mm_prefix:
-                raise NotImplementedError("Mixed QMUL does not support multimodal ranges")
+                raise NotImplementedError(
+                    "Mixed QMUL does not support multimodal ranges"
+                )
             num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
                 split_decodes_and_prefills(common_attn_metadata, decode_threshold=1)
             )
@@ -2601,10 +2615,11 @@ class FlashInferImpl(AttentionImpl):
         self.nvfp4_fa2 = self.is_kvcache_nvfp4 and _nvfp4_kv_on_fa2()
         self.nvfp4_trtllm = self.is_kvcache_nvfp4 and not self.nvfp4_fa2
         self.is_kvcache_fp8_k_nvfp4_v = kv_cache_dtype == "fp8_k_nvfp4_v"
+        use_mixed_qmul = (
+            self.is_kvcache_fp8_k_nvfp4_v and envs.VLLM_FLASHINFER_MIXED_KV_QMUL
+        )
         self.stage_mixed_prefill = (
-            self.is_kvcache_fp8_k_nvfp4_v
-            and envs.VLLM_FLASHINFER_MIXED_KV_QMUL
-            and envs.VLLM_FLASHINFER_MIXED_KV_QMUL_PREFILL == "staged"
+            use_mixed_qmul and envs.VLLM_FLASHINFER_MIXED_KV_QMUL_PREFILL == "staged"
         )
         if self.stage_mixed_prefill and (
             force_use_trtllm_attention() is False
@@ -2686,7 +2701,7 @@ class FlashInferImpl(AttentionImpl):
         # Allocated eagerly to stay out of CUDA-graph capture; DCP all-gathers
         # the decode query over heads.
         self._multi_ctas_kv_counter_buffer: torch.Tensor | None = None
-        if vllm_config is not None:
+        if vllm_config is not None and not use_mixed_qmul:
             _sched = vllm_config.scheduler_config
             counter_heads = num_heads * self.dcp_world_size
             if self.is_kvcache_fp8_k_nvfp4_v:
@@ -2960,7 +2975,7 @@ class FlashInferImpl(AttentionImpl):
                 kv_cache_permute, hs
             )
             if (batch := attn_metadata.mixed_qmul) is not None:
-                from flashinfer.attention.mixed_kv import paged_fp8_k_nvfp4_v_fmha
+                from flashinfer import paged_fp8_k_nvfp4_v_fmha
 
                 if get_flashinfer_layout_string(kv_cache_layout) == "NHD":
                     key_data = key_data.transpose(1, 2)
