@@ -2,8 +2,116 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Verify native mixed FMHA against the real vLLM writer, not a simulated pack."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
+
+
+@pytest.fixture
+def fi_backend():
+    if torch.version.cuda is None:
+        pytest.skip("requires CUDA builds of vLLM and FlashInfer, not a GPU")
+    pytest.importorskip("flashinfer")
+    from vllm.v1.attention.backends import flashinfer
+
+    return flashinfer
+
+
+@pytest.mark.parametrize(
+    ("direct", "has_api", "dim", "expected"),
+    [
+        (True, True, 128, None),
+        (True, True, 256, None),
+        (True, True, 64, "head_size=128 or 256"),
+        (True, False, 128, "lacks paged_fp8_k_nvfp4_v_fmha"),
+        (False, True, 128, "registry does not advertise"),
+    ],
+)
+def test_mixed_reader_requires_only_its_own_implementation(
+    monkeypatch, direct, has_api, dim, expected, fi_backend
+):
+    import flashinfer as fi
+    from flashinfer import artifacts
+
+    flashinfer = fi_backend
+
+    monkeypatch.setattr(flashinfer.envs, "VLLM_FLASHINFER_MIXED_KV_QMUL", direct)
+    monkeypatch.setattr(
+        fi, "paged_fp8_k_nvfp4_v_fmha", object if has_api else None, raising=False
+    )
+
+    def check_registry(*args):
+        assert not direct, "direct attention must not consult a cubin registry"
+        return False
+
+    monkeypatch.setattr(
+        artifacts, "supports_trtllm_gen_mixed_kv", check_registry, raising=False
+    )
+    reason = flashinfer.FlashInferBackend.supports_combination(
+        dim,
+        torch.bfloat16,
+        "fp8_k_nvfp4_v",
+        64,
+        False,
+        False,
+        False,
+        False,
+        flashinfer.DeviceCapability(10, 3),
+    )
+    if expected is None:
+        assert reason is None
+    else:
+        assert reason and expected in reason
+
+
+def test_direct_reader_skips_trtllm_decode_workspace(monkeypatch, fi_backend):
+    flashinfer = fi_backend
+    monkeypatch.setattr(flashinfer.envs, "VLLM_FLASHINFER_MIXED_KV_QMUL", True)
+    monkeypatch.setattr(
+        flashinfer.envs, "VLLM_FLASHINFER_MIXED_KV_QMUL_PREFILL", "direct"
+    )
+    monkeypatch.setattr(flashinfer, "can_use_trtllm_attention", lambda *a, **kw: False)
+    config = SimpleNamespace(
+        attention_config=SimpleNamespace(
+            flashinfer_paged_backend="trtllm-gen",
+            disable_flashinfer_q_quantization=False,
+        ),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+    )
+    monkeypatch.setattr(flashinfer, "get_current_vllm_config_or_none", lambda: config)
+    impl = flashinfer.FlashInferImpl(8, 128, 0.125, 2, None, None, "fp8_k_nvfp4_v")
+    assert impl._multi_ctas_kv_counter_buffer is None
+
+
+def test_direct_metadata_preserves_layout_and_device_views(fi_backend):
+    builder = object.__new__(fi_backend.FlashInferMetadataBuilder)
+    builder.is_kvcache_fp8_k_nvfp4_v = builder.use_mixed_qmul = True
+    builder.use_doc_segments = False
+    builder.mm_prefix_query_ranges = None
+    layout = object()
+    builder.cache_config = SimpleNamespace(get_resolved_kv_cache_layout=lambda: layout)
+    builder.q_data_type_prefill = builder.q_data_type_decode = torch.float8_e4m3fn
+    offsets = torch.tensor([0, 1, 4], dtype=torch.int32)
+    common = SimpleNamespace(
+        num_reqs=2,
+        num_actual_tokens=4,
+        causal=True,
+        max_query_len=3,
+        max_seq_len=84,
+        seq_lens=torch.tensor([84, 19], dtype=torch.int32),
+        block_table_tensor=torch.tensor([[2, 0], [1, -1]], dtype=torch.int32),
+        query_start_loc_cpu=offsets,
+        query_start_loc=offsets,
+    )
+    meta = builder.build(0, common)
+    assert meta.kv_cache_layout is layout
+    assert (meta.num_decode_tokens, meta.num_prefill_tokens) == (1, 3)
+    batch = meta.mixed_qmul
+    assert batch is not None and (batch.max_query_len, batch.max_seq_len) == (3, 84)
+    assert batch.block_table.data_ptr() == common.block_table_tensor.data_ptr()
+    assert batch.seq_lens.data_ptr() == common.seq_lens.data_ptr()
+    assert batch.query_start_loc.data_ptr() == offsets.data_ptr()
 
 
 def test_staged_prefill_budget_falls_back_before_allocation():
