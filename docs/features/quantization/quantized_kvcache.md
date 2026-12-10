@@ -91,6 +91,17 @@ dimension 128 or 256 and requires a CUDA 13.4-capable assembler.
 `VLLM_FLASHINFER_MIXED_KV_QMUL_PREFILL=staged` additionally requires the
 ordinary FP8 context kernel, not a mixed-KV context kernel.
 
+If Triton reports `Unsupported .version 9.4`, set
+`TRITON_PTXAS_BLACKWELL_PATH` to the absolute path of a CUDA 13.4+ `ptxas`
+on every worker before starting vLLM. Changing `PATH` alone may leave
+Triton's bundled assembler selected.
+
+```bash
+VLLM_FLASHINFER_MIXED_KV_QMUL=1 vllm serve "$MODEL" \
+  --dtype bfloat16 --attention-backend FLASHINFER \
+  --block-size 64 --kv-cache-dtype fp8_k_nvfp4_v
+```
+
 ## Examples
 
 ### 1. No Calibration (`kv_cache_dtype="fp8"`)
