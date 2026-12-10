@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Verify native mixed FMHA against the real vLLM writer, not a simulated pack."""
 
+from math import log
 from types import SimpleNamespace
 
 import pytest
@@ -190,6 +191,43 @@ def test_staged_prefill_budget_falls_back_before_allocation():
     assert sentinel.item() == 17.0
 
 
+def _exact_attention_inputs(dim, device):
+    tokens, heads = 69, 2
+    rng = torch.Generator(device=device).manual_seed(23)
+    exponents = torch.randint(
+        -3, 4, (tokens, heads, dim // 16), device=device, generator=rng
+    )
+    # Every group of 16 and its scale are exactly representable in NVFP4.
+    v = (6 * (2.0**exponents)).repeat_interleave(16, -1).bfloat16()
+    k = torch.zeros_like(v)
+    positions = torch.arange(tokens, device=device)[:, None]
+    kv_heads = torch.arange(heads, device=device)
+    k[..., -1] = 2 * ((positions + kv_heads) % 2) - 1
+    q = torch.zeros(tokens, heads * 4, dim, device=device)
+    q[..., -1] = 2 * (torch.arange(heads * 4, device=device) % 2) - 1
+    # Logits are +/-log(2): a matching sign has four times the other weight.
+    w = torch.where(k[..., -1:].repeat_interleave(4, 1) == q[..., -1:], 4.0, 1.0)
+    expected = (v.float().repeat_interleave(4, 1) * w).cumsum(0) / w.cumsum(0)
+    return k, v, q.to(torch.float8_e4m3fn), expected
+
+
+@pytest.mark.parametrize("dim", [128, 256])
+def test_writer_reader_oracle_observes_last_key_lane(dim):
+    k, v, q, expected = _exact_attention_inputs(dim, "cpu")
+    keys = k.float().repeat_interleave(4, 1).transpose(0, 1)
+    values = v.float().repeat_interleave(4, 1).transpose(0, 1)
+
+    def attention(keys):
+        return torch.nn.functional.scaled_dot_product_attention(
+            q.float().transpose(0, 1), keys, values, is_causal=True, scale=log(2)
+        ).transpose(0, 1)
+
+    torch.testing.assert_close(attention(keys), expected)
+    wrong = attention(torch.zeros_like(keys))
+    # Last row is also the one-token decode case.
+    assert not torch.allclose(wrong[-1], expected[-1], rtol=0.006, atol=0.01)
+
+
 @pytest.mark.parametrize("dim,layout", [(128, "HND"), (256, "NHD")])
 def test_vllm_packed_writer_to_qmul(dim, layout):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
@@ -203,7 +241,9 @@ def test_vllm_packed_writer_to_qmul(dim, layout):
     from vllm.v1.attention.ops.flashinfer_mixed_kv_prefill import maybe_staged_prefill
 
     device = "cuda"
-    pages, heads, page, tokens = 3, 2, 64, 69
+    k, v, q, expected = _exact_attention_inputs(dim, device)
+    tokens, heads, _ = k.shape
+    pages, page = 3, 64
     width = dim + dim // 2 + dim // 16
     shape = (pages, heads, page, width)
     if layout == "HND":
@@ -216,14 +256,6 @@ def test_vllm_packed_writer_to_qmul(dim, layout):
         )
     # Unwritten K and scale bytes may encode NaNs, including within a live page.
     writer_cache.fill_(0x7F)
-    # Scale variation across tokens AND channel groups exposes a linear/swizzled
-    # mismatch. Six times a power of two is exactly representable by the writer.
-    rng = torch.Generator(device=device).manual_seed(23)
-    exponents = torch.randint(
-        -3, 4, (tokens, heads, dim // 16), device=device, generator=rng
-    )
-    v = (6 * (2.0**exponents)).repeat_interleave(16, -1).bfloat16()
-    k = torch.zeros_like(v)
     slots = torch.arange(tokens, device=device)
     slots = torch.where(slots < page, 2 * page + slots, slots - page)
     scale = torch.tensor(0.5, device=device)
@@ -232,7 +264,6 @@ def test_vllm_packed_writer_to_qmul(dim, layout):
     )
     views = fp8_k_nvfp4_v_cache_split_views(writer_cache, dim)
     k_cache, v_cache, sf = (x.transpose(1, 2) for x in views)
-    q = torch.ones((tokens, heads * 4, dim), device=device).to(torch.float8_e4m3fn)
     out = torch.empty_like(q, dtype=torch.bfloat16)
     table = torch.tensor([[2, 0]], device=device, dtype=torch.int32)
     length = torch.tensor([tokens], device=device, dtype=torch.int32)
@@ -248,13 +279,9 @@ def test_vllm_packed_writer_to_qmul(dim, layout):
             ptr,
             max_q_len=n,
             out=out[:n],
-            qk_scale=0.5 / dim**0.5,
+            qk_scale=0.5 * log(2),
             v_scale=0.5,
         )
-        # K=0 makes causal attention a uniform average. Compute the answer
-        # directly from the original values, without reading any packed bytes.
-        denom = torch.arange(1, tokens + 1, device=device)[:, None, None]
-        expected = (v.float().cumsum(0) / denom).repeat_interleave(4, dim=1)
         torch.testing.assert_close(
             out[:n].float(), expected[-n:], rtol=0.006, atol=0.01
         )
@@ -272,7 +299,7 @@ def test_vllm_packed_writer_to_qmul(dim, layout):
                 max_q_len=n,
                 num_decodes=0,
                 num_decode_tokens=0,
-                qk_scale=0.5 / dim**0.5,
+                qk_scale=0.5 * log(2),
                 v_scale=0.5,
                 get_workspace=lambda: torch.empty(
                     256 << 20, device=device, dtype=torch.uint8
